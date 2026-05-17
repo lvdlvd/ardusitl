@@ -54,7 +54,13 @@ func (c *Conn) WaitForHeartbeat(ctx context.Context) error {
 	defer cancel()
 	select {
 	case <-ctx.Done():
+		// If the reader died, surface that as the real cause.
+		if readErr := c.ReadErr(); readErr != nil {
+			return fmt.Errorf("waiting for heartbeat: reader stopped: %w", readErr)
+		}
 		return fmt.Errorf("waiting for heartbeat: %w", ctx.Err())
+	case <-c.Done():
+		return fmt.Errorf("waiting for heartbeat: connection closed: %w", c.ReadErr())
 	case msg := <-ch:
 		if _, ok := asHeartbeat(msg); !ok {
 			return fmt.Errorf("dispatch routed non-heartbeat to heartbeat subscriber")
@@ -113,7 +119,7 @@ func (c *Conn) SetParam(ctx context.Context, name string, value float32) error {
 		return fmt.Errorf("param name %q too long (max 16)", name)
 	}
 
-	ch := make(chan Message, 16)
+	ch := make(chan Message, 256)
 	cancel := c.Subscribe(ch, MsgIDParamValue)
 	defer cancel()
 
@@ -121,27 +127,27 @@ func (c *Conn) SetParam(ctx context.Context, name string, value float32) error {
 		return fmt.Errorf("send PARAM_SET %s: %w", name, err)
 	}
 
-	// Brief wait to let the SET land before we issue the verifying READ.
-	time.Sleep(200 * time.Millisecond)
-
-	if err := c.Send(makeParamRequestRead(defaultTargetSystem, defaultTargetComponent, name)); err != nil {
-		return fmt.Errorf("send PARAM_REQUEST_READ %s: %w", name, err)
-	}
-
+	// Wait for the autopilot's echo. The protocol guarantees it
+	// will broadcast a PARAM_VALUE for our SET; we just have to
+	// pick it out of any unrelated PARAM_VALUE traffic.
+	var sawNames []string
 	for {
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("verifying param %s: %w", name, ctx.Err())
+			return fmt.Errorf("waiting for %s SET echo (saw %d params: %v): %w",
+				name, len(sawNames), sawNames, ctx.Err())
 		case msg := <-ch:
 			pv, ok := asParamValue(msg)
 			if !ok {
 				continue
 			}
-			if trimParamID(pv.ParamId) != name {
-				continue // someone else's echo
+			pid := trimParamID(pv.ParamId)
+			if pid != name {
+				sawNames = append(sawNames, pid)
+				continue
 			}
 			if math.Abs(float64(pv.ParamValue-value)) > 1e-6 {
-				return fmt.Errorf("param %s readback mismatch: wanted %v, got %v",
+				return fmt.Errorf("param %s SET echo value mismatch: wanted %v, got %v",
 					name, value, pv.ParamValue)
 			}
 			return nil
