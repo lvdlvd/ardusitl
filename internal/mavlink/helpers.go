@@ -223,21 +223,49 @@ func (c *Conn) Arm(ctx context.Context) error {
 // autopilot) and waits until the reader goroutine sees EOF. The
 // caller must then Dial again to talk to the rebooted autopilot.
 func (c *Conn) Reboot(ctx context.Context) error {
+	ackCh := make(chan Message, 4)
+	cancelAck := c.Subscribe(ackCh, MsgIDCommandAck)
+	defer cancelAck()
+
 	if err := c.Send(makeCommandLong(defaultTargetSystem, defaultTargetComponent,
 		ardupilotmega.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN,
-		1, 0, 0, 0, 0, 0, 0)); err != nil {
+		1,        // param1: reboot autopilot
+		0,        // param2
+		0,        // param3
+		0,        // param4
+		0,        // param5
+		20190226, // param6: force-reboot magic (bypasses safety checks)
+		0)); err != nil {
 		return fmt.Errorf("send REBOOT: %w", err)
 	}
 
-	select {
-	case <-ctx.Done():
-		return fmt.Errorf("waiting for reboot EOF: %w", ctx.Err())
-	case <-c.Done():
-		err := c.ReadErr()
-		if err == nil || isExpectedRebootError(err) {
-			return nil
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for reboot: %w", ctx.Err())
+		case <-c.Done():
+			err := c.ReadErr()
+			if err == nil || isExpectedRebootError(err) {
+				return nil
+			}
+			return fmt.Errorf("reader stopped with unexpected error during reboot: %w", err)
+		case msg := <-ackCh:
+			ack, ok := msg.(*ardupilotmega.CommandAck)
+			if !ok {
+				continue
+			}
+			if ack.Command != ardupilotmega.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN {
+				continue // some other command's ack
+			}
+			// ack.Result == 0 means MAV_RESULT_ACCEPTED. We don't
+			// return on accepted-without-EOF because the autopilot
+			// hasn't actually rebooted yet; keep waiting for EOF.
+			// Any non-accepted result is a hard failure.
+			if ack.Result != 0 {
+				return fmt.Errorf("reboot rejected: MAV_RESULT=%d", ack.Result)
+			}
+			// Accepted - keep waiting for EOF.
 		}
-		return fmt.Errorf("reader stopped with unexpected error during reboot: %w", err)
 	}
 }
 

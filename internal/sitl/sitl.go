@@ -75,9 +75,14 @@ type LaunchOptions struct {
 	InstanceID int
 
 	// LogPath is where the autopilot's stdout and stderr go. The
-	// file is created/truncated at launch; the caller usually wants
-	// this to be inside the run's output directory.
+	// file is created at launch; the caller usually wants this to
+	// be inside the run's output directory.
 	LogPath string
+
+	// AppendLog, if true, opens the log file in append mode rather
+	// than truncating it. Use this for a relaunch that should
+	// preserve the previous run's output in the same file.
+	AppendLog bool
 
 	// ExtraArgs lets the caller pass through additional flags
 	// (e.g. --uartA=tcp:14550). Empty by default.
@@ -111,9 +116,15 @@ func Launch(opts LaunchOptions) (*Process, error) {
 		return nil, err
 	}
 
-	logFile, err := os.Create(opts.LogPath)
+	flags := os.O_WRONLY | os.O_CREATE
+	if opts.AppendLog {
+		flags |= os.O_APPEND
+	} else {
+		flags |= os.O_TRUNC
+	}
+	logFile, err := os.OpenFile(opts.LogPath, flags, 0o644)
 	if err != nil {
-		return nil, fmt.Errorf("create log file %s: %w", opts.LogPath, err)
+		return nil, fmt.Errorf("open log file %s: %w", opts.LogPath, err)
 	}
 
 	args := buildArgs(opts)

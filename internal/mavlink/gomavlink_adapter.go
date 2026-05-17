@@ -89,6 +89,14 @@ func (a *gomavlinkDecoderAdapter) Decode() (Message, error) {
 	return msg, nil
 }
 
+// Resync discards bytes until the next valid STX marker. Used to
+// recover from a single garbage byte / bad CRC without tearing down
+// the connection.
+func (a *gomavlinkDecoderAdapter) Resync() error {
+	_, err := a.dec.Resync()
+	return err
+}
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------

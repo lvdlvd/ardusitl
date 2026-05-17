@@ -160,8 +160,12 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 		lg.Printf("staged %d script files from %s", copied, scriptsSrc)
 	}
 
-	// ---- Step 2: launch the autopilot subprocess ----
-	proc, err := sitl.Launch(sitl.LaunchOptions{
+	// launchOpts is captured here so the initial launch and the
+	// post-SCR_ENABLE restart in step 7 are guaranteed to use
+	// identical args. The autopilot's argv determines the SERIAL0
+	// binding, port allocation, model, etc. - drift between the two
+	// launches would produce confusing failures.
+	launchOpts := sitl.LaunchOptions{
 		BinaryPath: autopilotBin,
 		CWD:        outputDir,
 		Home:       sitl.HomeString(cfg.HomeLat, cfg.HomeLon, cfg.HomeAlt, cfg.HomeHeading),
@@ -169,7 +173,15 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 		SpeedUp:    cfg.SpeedUp,
 		InstanceID: 0,
 		LogPath:    filepath.Join(outputDir, "sitl.log"),
-	})
+		// --serial0 tcp:0 binds SERIAL0 (the primary MAVLink port) to
+		// a TCP listener at base-port+0. --base-port 5760 makes that
+		// our well-known 5760. Without these, SITL puts a serial
+		// console (not MAVLink) on 5760 by default.
+		ExtraArgs: []string{"--serial0", "tcp:0", "--base-port", "5760"},
+	}
+
+	// ---- Step 2: launch the autopilot subprocess ----
+	proc, err := sitl.Launch(launchOpts)
 	if err != nil {
 		return fmt.Errorf("launch autopilot: %w", err)
 	}
@@ -194,7 +206,7 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 	if err != nil {
 		return fmt.Errorf("dial mavlink: %w", err)
 	}
-	// The connection is replaced after the reboot in step 7, so we
+	// The connection is replaced after the restart in step 7, so we
 	// can't simply `defer conn.Close()` here - it'd close a stale
 	// pointer. Instead we track the current connection in a variable
 	// captured by a single deferred closure.
@@ -224,23 +236,23 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 	cancel()
 	lg.Printf("param list drained")
 
-	// ---- Step 6: set pre-reboot params ----
+	// ---- Step 6: set pre-restart params ----
 	//
-	// SCR_ENABLE requires the reboot in step 7 to take effect. The
-	// SIM_* and ARMING_CHECK are runtime-changeable but set in the
-	// same batch for simplicity. SIM_SPEEDUP is NOT set here because
-	// it's already passed on the autopilot command line and double-
-	// setting has been observed to conflict.
-	preRebootParams := []struct {
+	// SCR_ENABLE requires an autopilot restart to take effect. The
+	// SIM_* and ARMING_REQUIRE are runtime-changeable but set in the
+	// same batch because they all persist via EEPROM across the
+	// restart. SIM_SPEEDUP is NOT set here because it's already
+	// passed on the autopilot command line.
+	preRestartParams := []struct {
 		name  string
 		value float32
 	}{
-		{"ARMING_CHECK", 0},
+		{"ARMING_REQUIRE", 0},
 		{"SIM_WIND_SPD", float32(cfg.WindSpeed)},
 		{"SIM_WIND_DIR", float32(cfg.WindDir)},
 		{"SCR_ENABLE", 1},
 	}
-	for _, p := range preRebootParams {
+	for _, p := range preRestartParams {
 		setCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		err := conn.SetParam(setCtx, p.name, p.value)
 		cancel()
@@ -250,59 +262,71 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 		lg.Printf("set %s = %v", p.name, p.value)
 	}
 
-	// ---- Step 7: reboot ----
-	lg.Printf("rebooting autopilot")
-	rbCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	if err := conn.Reboot(rbCtx); err != nil {
-		cancel()
-		return fmt.Errorf("reboot: %w", err)
-	}
-	cancel()
+	// ---- Step 7: restart the autopilot subprocess ----
+	//
+	// SCR_ENABLE=1 (and other reboot-required params) take effect on
+	// autopilot restart. We do a full process restart rather than a
+	// MAVLink soft-reboot for two reasons:
+	//
+	//   - We own the subprocess; the lower-level API is simpler and
+	//     deterministic.
+	//   - On our SITL build, soft-reboot's port rebinding produced
+	//     intermittent failures where TCP 5760 came back as a serial
+	//     console rather than MAVLink. A fresh process with the same
+	//     argv reliably re-establishes the same SERIAL0 binding.
+	//
+	// EEPROM lives in the cwd (outputDir) and persists across the
+	// restart, so the params we just set are visible to the new
+	// process.
+	lg.Printf("restarting autopilot to apply pre-flight params")
 	if err := conn.Close(); err != nil {
-		lg.Printf("close pre-reboot conn: %v", err)
+		lg.Printf("close pre-restart conn: %v", err)
 	}
 	conn = nil
 	currentConn = nil
+	if err := proc.Stop(5 * time.Second); err != nil {
+		return fmt.Errorf("stop autopilot for restart: %w", err)
+	}
 
-	// Wait for the autopilot to come back up.
-	postRebootListenCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	if err := proc.WaitForListen(postRebootListenCtx, mavlinkAddr); err != nil {
+	// Relaunch with AppendLog so we preserve the first launch's
+	// sitl.log content rather than truncating it.
+	relaunchOpts := launchOpts
+	relaunchOpts.AppendLog = true
+	proc, err = sitl.Launch(relaunchOpts)
+	if err != nil {
+		return fmt.Errorf("relaunch autopilot: %w", err)
+	}
+	lg.Printf("autopilot relaunched, pid=%d", proc.PID())
+
+	postRestartListenCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	if err := proc.WaitForListen(postRestartListenCtx, mavlinkAddr); err != nil {
 		cancel()
-		return fmt.Errorf("wait for post-reboot listen: %w", err)
+		return fmt.Errorf("wait for post-restart listen: %w", err)
 	}
 	cancel()
 	lg.Printf("autopilot back up")
 
-	// ---- Step 8: reopen MAVLink, redrain params, reset ARMING_CHECK ----
+	// ---- Step 8: reopen MAVLink, redrain params ----
 	conn, err = mavlink.Dial(ctx, mavlinkAddr)
 	if err != nil {
-		return fmt.Errorf("dial post-reboot: %w", err)
+		return fmt.Errorf("dial post-restart: %w", err)
 	}
 	currentConn = conn
 
 	hbCtx2, cancel := context.WithTimeout(ctx, 30*time.Second)
 	if err := conn.WaitForHeartbeat(hbCtx2); err != nil {
 		cancel()
-		return fmt.Errorf("heartbeat post-reboot: %w", err)
+		return fmt.Errorf("heartbeat post-restart: %w", err)
 	}
 	cancel()
 
 	plCtx2, cancel := context.WithTimeout(ctx, 60*time.Second)
 	if err := conn.WaitForParamList(plCtx2); err != nil {
 		cancel()
-		return fmt.Errorf("param list post-reboot: %w", err)
+		return fmt.Errorf("param list post-restart: %w", err)
 	}
 	cancel()
-
-	// Re-set ARMING_CHECK defensively (the pre-reboot value usually
-	// persists but not always).
-	armCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	if err := conn.SetParam(armCtx, "ARMING_CHECK", 0); err != nil {
-		cancel()
-		return fmt.Errorf("re-set ARMING_CHECK: %w", err)
-	}
-	cancel()
-	lg.Printf("post-reboot setup done")
+	lg.Printf("post-restart setup done")
 
 	// ---- Step 9: upload the mission ----
 	uploadCtx, cancel := context.WithTimeout(ctx, 60*time.Second)

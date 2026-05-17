@@ -52,8 +52,15 @@ type Encoder interface {
 // Decoder reads one MAVLink message from an underlying stream.
 // gomavlink's Decoder satisfies this. On a clean EOF Decode must
 // return io.EOF.
+//
+// Resync attempts to recover from a sync-loss error (e.g.
+// ErrMustSync, ErrBadCRC) by discarding bytes until the next valid
+// STX. Implementations that can't resync should make this a no-op
+// that returns the input error; the read loop will then exit as
+// before.
 type Decoder interface {
 	Decode() (Message, error)
+	Resync() error
 }
 
 // EncoderFactory and DecoderFactory let callers (and tests) plug in
@@ -233,15 +240,28 @@ func (c *Conn) Subscribe(ch chan<- Message, msgIDs ...int) (cancel func()) {
 }
 
 // readLoop reads frames from the decoder and dispatches them to
-// subscribers. It runs until Decode returns an error (including io.EOF
-// on Close or remote reboot).
+// subscribers. It runs until Decode returns an error that isn't
+// recoverable by Resync (typically io.EOF on Close or remote
+// reboot).
+//
+// Transient sync-loss errors (a single garbage byte where an STX
+// was expected, a bad CRC, etc.) trigger a resync and the loop
+// continues. Without this, a single corrupted byte on the wire
+// kills the connection - which has been observed in practice when
+// the autopilot emits non-MAVLink text on the same TCP socket
+// during boot or shutdown.
 func (c *Conn) readLoop() {
 	defer close(c.done)
 	for {
 		msg, err := c.dec.Decode()
 		if err != nil {
-			c.readErr = err
-			return
+			// Try to resync. If that also fails, give up.
+			if rerr := c.dec.Resync(); rerr != nil {
+				c.readErr = err
+				return
+			}
+			// Resync succeeded; continue reading.
+			continue
 		}
 		c.dispatch(msg)
 	}

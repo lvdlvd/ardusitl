@@ -76,6 +76,14 @@ func (d *fakeDecoder) Decode() (Message, error) {
 	}
 }
 
+// Resync for the fake decoder: there's no byte stream to resync
+// against, so any sync error from the fake is unrecoverable. Return
+// io.EOF so the readLoop gives up and exits, matching the behaviour
+// callers expect for a hard error.
+func (d *fakeDecoder) Resync() error {
+	return io.EOF
+}
+
 // makeFakeConn builds a Conn backed by an in-process pipe so the
 // reader goroutine can be exercised end-to-end. The Conn's "incoming"
 // stream is fed by writing fakeMsg values to inbound.ch.
