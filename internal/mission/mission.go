@@ -299,9 +299,13 @@ func Upload(ctx context.Context, conn Conn, items []Item) error {
 		return fmt.Errorf("too many items: %d (max %d)", len(items), math.MaxUint16)
 	}
 
-	if err := conn.SendMissionClearAll(); err != nil {
-		return fmt.Errorf("clear mission: %w", err)
-	}
+	// We deliberately do NOT send MISSION_CLEAR_ALL first: sending
+	// MISSION_COUNT implicitly tells the autopilot to discard any
+	// existing mission and prepare to receive a new one. The CLEAR_ALL
+	// path produced its own MISSION_ACK which raced with the
+	// subscription that NextMissionRequest sets up, causing the upload
+	// to misread the CLEAR_ALL ACK as a premature ACK for the new
+	// mission.
 
 	count := uint16(len(items))
 	if err := conn.SendMissionCount(count); err != nil {

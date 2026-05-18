@@ -2,15 +2,25 @@
 // autopilot, configures it via MAVLink, uploads a mission, arms,
 // switches to AUTO, monitors the flight, and tears everything down.
 //
-// Run is the only public entry point. The full 14-step sequence is
-// documented in the project README and implemented top-to-bottom in
-// Run() itself, so a reader can follow what happens without
-// jumping between helper functions.
+// Run is the only public entry point. The sequence is implemented
+// top-to-bottom in Run() itself, so a reader can follow what happens
+// without jumping between helper functions.
 //
 // All async I/O is bridged into channels and consumed via select, so
 // every step honours the context's cancellation deadline. SIGINT
 // handling belongs to the caller (cmd/ardusitl/main.go); this
 // package just takes a ctx and respects it.
+//
+// We previously tried using `--defaults defaults.parm` to apply
+// pre-flight parameters at boot, which would have collapsed the
+// launch-set-restart-relaunch dance into a single launch. It works
+// in a standalone arduplane invocation but did not produce the
+// expected runtime parameter values when invoked from this harness;
+// the divergence was never fully diagnosed. We use the MAVLink
+// SET path here because it's what we can observe end-to-end (the
+// SET produces a PARAM_VALUE echo we can confirm) and because the
+// one previous failure mode - SETs lost across restart due to
+// async EEPROM commit - is fixed by an explicit commit delay.
 package run
 
 import (
@@ -21,6 +31,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/lvdlvd/gomavlink/ardupilotmega"
@@ -41,9 +52,9 @@ type Config struct {
 	// MissionFile is the path to a QGC WPL 110 .waypoints file.
 	MissionFile string
 
-	// ScriptsDir is the source directory whose contents (Lua + data
-	// files) are copied into the run's <output-dir>/scripts/ before
-	// the autopilot is launched. May be empty.
+	// ScriptsDir is the source directory whose *.lua and *.txt files
+	// are copied into the run's <output-dir>/scripts/ before the
+	// autopilot is launched. May be empty.
 	ScriptsDir string
 
 	// OutputDir is the directory for this run's outputs. Created if
@@ -72,10 +83,6 @@ const mavlinkAddr = "127.0.0.1:5760"
 // onto the primary error rather than overwriting it.
 func Run(ctx context.Context, cfg Config) (retErr error) {
 	// ---- Step 0: resolve paths and validate inputs ----
-	//
-	// All paths are made absolute up front so later code never has
-	// to think about cwds. We do all the cheap checks here so we
-	// fail fast and loudly before launching a subprocess.
 	if cfg.ArdupilotRoot == "" {
 		return errors.New("ArdupilotRoot is required")
 	}
@@ -138,8 +145,10 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 	lg := log.New(io.MultiWriter(os.Stdout, logFile), "[ardusitl] ", log.LstdFlags|log.Lmicroseconds)
 	lg.Printf("output dir: %s", outputDir)
 
-	// Stage user-supplied scripts (top-level files only - no recursion,
-	// to avoid inadvertently copying editor backup dirs or similar).
+	// Stage Lua scripts and landmark data. Only *.lua and *.txt are
+	// copied; the source directory may contain design docs, helper
+	// scripts in other languages, etc. that the autopilot would
+	// either ignore or choke on.
 	if scriptsSrc != "" {
 		entries, err := os.ReadDir(scriptsSrc)
 		if err != nil {
@@ -150,21 +159,22 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 			if e.IsDir() {
 				continue
 			}
-			src := filepath.Join(scriptsSrc, e.Name())
-			dst := filepath.Join(scriptsDst, e.Name())
+			name := e.Name()
+			if !strings.HasSuffix(name, ".lua") && !strings.HasSuffix(name, ".txt") {
+				continue
+			}
+			src := filepath.Join(scriptsSrc, name)
+			dst := filepath.Join(scriptsDst, name)
 			if err := copyFile(src, dst); err != nil {
-				return fmt.Errorf("copy %s: %w", e.Name(), err)
+				return fmt.Errorf("copy %s: %w", name, err)
 			}
 			copied++
 		}
-		lg.Printf("staged %d script files from %s", copied, scriptsSrc)
+		lg.Printf("staged %d Lua/data files from %s", copied, scriptsSrc)
 	}
 
 	// launchOpts is captured here so the initial launch and the
-	// post-SCR_ENABLE restart in step 7 are guaranteed to use
-	// identical args. The autopilot's argv determines the SERIAL0
-	// binding, port allocation, model, etc. - drift between the two
-	// launches would produce confusing failures.
+	// post-SCR_ENABLE relaunch use identical args.
 	launchOpts := sitl.LaunchOptions{
 		BinaryPath: autopilotBin,
 		CWD:        outputDir,
@@ -173,10 +183,10 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 		SpeedUp:    cfg.SpeedUp,
 		InstanceID: 0,
 		LogPath:    filepath.Join(outputDir, "sitl.log"),
-		// --serial0 tcp:0 binds SERIAL0 (the primary MAVLink port) to
-		// a TCP listener at base-port+0. --base-port 5760 makes that
-		// our well-known 5760. Without these, SITL puts a serial
-		// console (not MAVLink) on 5760 by default.
+		// --serial0 tcp:0 binds the primary MAVLink port to TCP
+		// at base-port+0. --base-port 5760 makes that our well-
+		// known 5760. Without these, SITL puts a serial console
+		// (not MAVLink) on 5760 by default.
 		ExtraArgs: []string{"--serial0", "tcp:0", "--base-port", "5760"},
 	}
 
@@ -208,8 +218,7 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 	}
 	// The connection is replaced after the restart in step 7, so we
 	// can't simply `defer conn.Close()` here - it'd close a stale
-	// pointer. Instead we track the current connection in a variable
-	// captured by a single deferred closure.
+	// pointer. Track via a closure variable.
 	currentConn := conn
 	defer func() {
 		if currentConn != nil {
@@ -238,11 +247,12 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 
 	// ---- Step 6: set pre-restart params ----
 	//
-	// SCR_ENABLE requires an autopilot restart to take effect. The
-	// SIM_* and ARMING_REQUIRE are runtime-changeable but set in the
-	// same batch because they all persist via EEPROM across the
-	// restart. SIM_SPEEDUP is NOT set here because it's already
-	// passed on the autopilot command line.
+	// SCR_ENABLE requires a restart to take effect. The SIM_* and
+	// ARMING_REQUIRE are runtime-changeable but set in the same
+	// batch because they all persist to EEPROM and survive the
+	// restart. SIM_SPEEDUP is NOT set here because it's passed on
+	// the autopilot command line and double-setting has been
+	// observed to conflict.
 	preRestartParams := []struct {
 		name  string
 		value float32
@@ -262,22 +272,30 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 		lg.Printf("set %s = %v", p.name, p.value)
 	}
 
-	// ---- Step 7: restart the autopilot subprocess ----
+	// ---- Step 7: wait for EEPROM commit ----
+	//
+	// ArduPilot's `param_set_and_save` echoes back when the value is
+	// in memory and queued for write, but the eeprom.bin write itself
+	// happens on a slow timer. Empirically, ~1s is enough; we use 5s
+	// to be definitively safe. Without this delay, params can be lost
+	// across the restart.
+	const eepromCommitDelay = 5 * time.Second
+	lg.Printf("waiting %v for EEPROM commit", eepromCommitDelay)
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("EEPROM commit delay: %w", ctx.Err())
+	case <-time.After(eepromCommitDelay):
+	}
+
+	// ---- Step 8: restart the autopilot subprocess ----
 	//
 	// SCR_ENABLE=1 (and other reboot-required params) take effect on
-	// autopilot restart. We do a full process restart rather than a
-	// MAVLink soft-reboot for two reasons:
-	//
-	//   - We own the subprocess; the lower-level API is simpler and
-	//     deterministic.
-	//   - On our SITL build, soft-reboot's port rebinding produced
-	//     intermittent failures where TCP 5760 came back as a serial
-	//     console rather than MAVLink. A fresh process with the same
-	//     argv reliably re-establishes the same SERIAL0 binding.
-	//
-	// EEPROM lives in the cwd (outputDir) and persists across the
-	// restart, so the params we just set are visible to the new
-	// process.
+	// restart. We do a full process restart (rather than a MAVLink
+	// soft-reboot) because we own the subprocess; the lower-level
+	// API is simpler and the post-soft-reboot SERIAL0 rebinding has
+	// been observed to be unreliable on our SITL build. EEPROM
+	// persists across the restart, so the params we set are visible
+	// to the new process.
 	lg.Printf("restarting autopilot to apply pre-flight params")
 	if err := conn.Close(); err != nil {
 		lg.Printf("close pre-restart conn: %v", err)
@@ -306,7 +324,7 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 	cancel()
 	lg.Printf("autopilot back up")
 
-	// ---- Step 8: reopen MAVLink, redrain params ----
+	// ---- Step 9: reopen MAVLink, drain params ----
 	conn, err = mavlink.Dial(ctx, mavlinkAddr)
 	if err != nil {
 		return fmt.Errorf("dial post-restart: %w", err)
@@ -328,7 +346,7 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 	cancel()
 	lg.Printf("post-restart setup done")
 
-	// ---- Step 9: upload the mission ----
+	// ---- Step 10: upload the mission ----
 	uploadCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	if err := mission.Upload(uploadCtx, mavlink.NewMissionAdapter(conn), missions); err != nil {
 		cancel()
@@ -337,7 +355,7 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 	cancel()
 	lg.Printf("uploaded %d mission items", len(missions))
 
-	// ---- Step 10: MANUAL, arm, AUTO ----
+	// ---- Step 11: MANUAL, arm, AUTO ----
 	manCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	if err := conn.SetMode(manCtx, "MANUAL"); err != nil {
 		cancel()
@@ -345,8 +363,8 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 	}
 	cancel()
 
-	armCtx2, cancel := context.WithTimeout(ctx, 20*time.Second)
-	if err := conn.Arm(armCtx2); err != nil {
+	armCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	if err := conn.Arm(armCtx); err != nil {
 		cancel()
 		return fmt.Errorf("arm: %w", err)
 	}
@@ -360,12 +378,12 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 	cancel()
 	lg.Printf("flight started")
 
-	// ---- Step 11: monitor the flight ----
+	// ---- Step 12: monitor the flight ----
 	//
 	// Exit on whichever happens first: MISSION_ITEM_REACHED with
 	// seq == last, or disarm-after-armed via HEARTBEAT (which fires
-	// after RTL landing). We also watch the autopilot's exit
-	// channel: unexpected death mid-flight is a hard error.
+	// after RTL landing). We also watch the autopilot's exit channel:
+	// unexpected death mid-flight is a hard error.
 	//
 	// armedOnce guards against the "disarmed before takeoff" race:
 	// the first heartbeats may arrive before the arm command has
@@ -382,6 +400,7 @@ monitorLoop:
 		select {
 		case <-ctx.Done():
 			cancelSub()
+			time.Sleep(2 * time.Second)
 			return fmt.Errorf("monitor flight: %w", ctx.Err())
 		case err := <-proc.Exited():
 			cancelSub()
@@ -412,7 +431,7 @@ monitorLoop:
 	}
 	cancelSub()
 
-	// ---- Step 12: brief flush delay for Lua logs ----
+	// ---- Step 13: brief flush delay for Lua logs ----
 	//
 	// logger:write in the Lua script buffers asynchronously. Wait a
 	// few wall-seconds so the buffer flushes before we kill the
@@ -424,14 +443,12 @@ monitorLoop:
 	case <-time.After(flushDelay):
 	}
 
-	// ---- Step 13: shutdown happens in the deferred cleanups above ----
+	// ---- Step 14: shutdown happens in the deferred cleanups above ----
 	lg.Printf("run complete")
 	return nil
 }
 
 // copyFile copies a single file, preserving the source's file mode.
-// Small enough that inlining would still be readable, but used in
-// two places via os.ReadDir loop and worth naming for clarity.
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {

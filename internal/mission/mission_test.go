@@ -258,8 +258,8 @@ func TestUpload_HappyPathInt(t *testing.T) {
 	if err := Upload(ctx, conn, items); err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
-	if !conn.clearCalled {
-		t.Error("clear all not called")
+	if conn.clearCalled {
+		t.Error("CLEAR_ALL should not be sent - MISSION_COUNT implicitly clears")
 	}
 	if conn.countSent != 3 {
 		t.Errorf("count sent = %d, want 3", conn.countSent)
