@@ -5,7 +5,7 @@ autopilot binary through a scripted mission and captures the binary
 log, without depending on `sim_vehicle.py`, MAVProxy, Python, or any
 other part of the ArduPilot development environment.
 
-Built specifically to support iteration on visual-navigation Lua
+Built specifically to support iteration on Lua
 scripts where the test cycle ("change a script, fly the mission, look
 at the log") happens many times an hour, and the orchestration layer
 needs to be invisible.
